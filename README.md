@@ -26,6 +26,10 @@ to preview the payload alone. Both commands run offline with no credentials.
    following bindings in your own deployment. Keep secrets out of source control.
 4. Set the cron trigger to `* * * * *` (once per minute).
 
+Before upgrading an existing deployment, reapply [schema.sql](schema.sql)
+to its D1 database to add `agent_recheck`. The schema preserves existing
+checkpoints. The Worker never creates or alters tables at runtime.
+
 | Binding | Type | Purpose |
 | --- | --- | --- |
 | `ACCOUNT_ID` | Variable | Account containing the gateways |
@@ -87,7 +91,7 @@ return HTTP 204 after committing the batch. Redirects are disabled.
   window keyed by source, gateway and start only when the revision increases.
   Acknowledge previously committed duplicates with 204. Never sum revisions.
 - The Agent leaves two minutes for log ingestion, initially scans five complete
-  minutes, then overlaps three minutes. Each run processes up to 15 minutes per
+  minutes, then overlaps three minutes. Each regular scan processes up to 15 minutes per
   gateway. Batches split at minute boundaries to stay within 256 KiB.
   A single oversized minute fails the run for that gateway.
 - Costs are rounded to integer nanodollars per request before aggregation.
@@ -96,8 +100,24 @@ return HTTP 204 after committing the batch. Redirects are disabled.
   windows as unknown.
 - D1 stores the initial start and the end of the last confirmed batch per
   source and gateway. Failures retry on the next tick by reading the source
-  again and signing a new request. Retention and late arrivals outside the
-  overlap can limit recovery. Monitor Worker failures and stalled checkpoints.
+  again and signing a new request. Monitor Worker failures and stalled checkpoints.
+
+## Late arrivals
+
+After regular sync succeeds, each gateway rechecks previously confirmed
+minutes for late logs. Round the two-minute delayed cutoff down to the nearest
+ten-minute boundary B. In steady state, the Agent revisits
+`[B - 30 minutes, B - 20 minutes)` once per ten-minute interval. For example,
+at 12:02 UTC it rescans 11:30 through 11:39 UTC.
+
+The first recheck starts at `agent_progress.initial_start`. Backlogs advance
+by at most one aligned ten-minute interval per tick, clipped to
+`confirmed_until`. Empty ranges are skipped. Rechecks send full replacement
+windows including zero-traffic minutes, with the current run's revision.
+Only a 204 advances `agent_recheck.rechecked_until` for that source and gateway.
+Older acknowledgements cannot rewind it. A failed recheck leaves regular
+progress intact. Logs arriving after the recheck or outside upstream
+retention can still be missed.
 
 ## Local diagnostics
 
@@ -111,6 +131,7 @@ hook the scheduler still reports only the number of failed gateways.
 | Code | Stage |
 | --- | --- |
 | `PROGRESS_READ`, `PROGRESS_INIT`, `PROGRESS_WRITE` | Checkpoint lookup, initialization or acknowledgement |
+| `RECHECK_READ`, `RECHECK_WRITE` | Late-arrival checkpoint lookup or acknowledgement |
 | `LOG_NETWORK`, `INGEST_NETWORK` | Fetch failed before a response, including timeouts and refused redirects |
 | `LOG_HTTP_403`, `INGEST_HTTP_401` | Examples of unsuccessful responses. The suffix is the HTTP status, omitted if invalid |
 | `LOG_VALIDATION`, `METRICS_VALIDATION`, `BATCH_VALIDATION` | Log decoding or pagination, aggregation, or payload construction |

@@ -35,6 +35,19 @@ function gatewaysFor(env) {
 
 async function sync(env, gateway, revision) {
   let stage = "PROGRESS_READ";
+  async function publish(start, end, acknowledge) {
+    stage = "LOG_VALIDATION";
+    const events = await collect(env, gateway, start, end);
+    stage = "METRICS_VALIDATION";
+    const windows = summarize(events, start, end);
+    stage = "BATCH_VALIDATION";
+    for (const part of batches(env.SOURCE_ID, gateway, revision, windows)) {
+      stage = "SIGNING";
+      await send(env, part.body);
+      await acknowledge(part.last + minute);
+    }
+  }
+
   try {
     const limit = Math.floor(revision / minute) * minute - 2 * minute;
     const query = (sql) => env.DB.prepare(sql).bind(env.SOURCE_ID, gateway);
@@ -53,29 +66,50 @@ async function sync(env, gateway, revision) {
         .run();
       mark = await lookup();
     }
-    if (mark.confirmed_until >= limit) return;
-    const start =
-      mark.confirmed_until == null
-        ? mark.initial_start
-        : Math.max(mark.initial_start, mark.confirmed_until - 3 * minute);
-    const end = Math.min(limit, start + 15 * minute);
-    stage = "LOG_VALIDATION";
-    const events = await collect(env, gateway, start, end);
-    stage = "METRICS_VALIDATION";
-    const windows = summarize(events, start, end);
-    stage = "BATCH_VALIDATION";
-    for (const part of batches(env.SOURCE_ID, gateway, revision, windows)) {
-      stage = "SIGNING";
-      await send(env, part.body);
-      stage = "PROGRESS_WRITE";
-      const until = part.last + minute;
-      await env.DB.prepare(
-        `UPDATE agent_progress SET confirmed_until=?
-      WHERE source_id=? AND gateway=? AND (confirmed_until IS NULL OR confirmed_until<?)`,
-      )
-        .bind(until, env.SOURCE_ID, gateway, until)
-        .run();
+    let confirmed = mark.confirmed_until;
+    if (confirmed == null || confirmed < limit) {
+      const start =
+        confirmed == null
+          ? mark.initial_start
+          : Math.max(mark.initial_start, confirmed - 3 * minute);
+      const end = Math.min(limit, start + 15 * minute);
+      if (start >= end) return;
+      await publish(start, end, async (until) => {
+        stage = "PROGRESS_WRITE";
+        await env.DB.prepare(
+          `UPDATE agent_progress SET confirmed_until=?
+           WHERE source_id=? AND gateway=? AND (confirmed_until IS NULL OR confirmed_until<?)`,
+        )
+          .bind(until, env.SOURCE_ID, gateway, until)
+          .run();
+      });
+      confirmed = end;
     }
+
+    const step = 10 * minute;
+    const due = Math.min(confirmed, Math.floor(limit / step) * step - 2 * step);
+    if (due <= mark.initial_start) return;
+    stage = "RECHECK_READ";
+    const prior = await query(
+      "SELECT rechecked_until FROM agent_recheck WHERE source_id=? AND gateway=?",
+    ).first();
+    const start = Math.max(
+      mark.initial_start,
+      prior?.rechecked_until ?? mark.initial_start,
+    );
+    if (start >= due) return;
+    // Catch up one aligned interval per tick, including partial first intervals.
+    const end = Math.min(due, (Math.floor(start / step) + 1) * step);
+    await publish(start, end, async (until) => {
+      stage = "RECHECK_WRITE";
+      await env.DB.prepare(
+        `INSERT INTO agent_recheck(source_id,gateway,rechecked_until) VALUES(?,?,?)
+         ON CONFLICT(source_id,gateway) DO UPDATE SET rechecked_until=excluded.rechecked_until
+         WHERE excluded.rechecked_until > agent_recheck.rechecked_until`,
+      )
+        .bind(env.SOURCE_ID, gateway, until)
+        .run();
+    });
   } catch (error) {
     if (typeof env.onFailure === "function") {
       await reportFailure(env, gateway, stage, error);

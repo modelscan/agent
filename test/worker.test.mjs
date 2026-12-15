@@ -65,8 +65,106 @@ function setup(t) {
     db
       .prepare("SELECT confirmed_until FROM agent_progress WHERE gateway=?")
       .get(id)?.confirmed_until;
-  return { env, log, posts, run, cursor };
+  const rechecked = (id = "demo") =>
+    db
+      .prepare(
+        "SELECT rechecked_until FROM agent_recheck WHERE source_id=? AND gateway=?",
+      )
+      .get(env.SOURCE_ID, id)?.rechecked_until;
+  return { env, log, posts, run, cursor, db, rechecked };
 }
+
+test("late logs replace full minutes on aligned ten-minute boundaries", async (t) => {
+  const { run, posts, cursor, rechecked, log } = setup(t);
+  const original = event("fast", start);
+  globalThis.fetch.mock.mockImplementationOnce(async () =>
+    Response.json({ result: [original] }),
+  );
+  await run();
+  assert.equal(JSON.parse(posts[0].body).windows[0].metrics[0].requests, 1);
+  await run(12);
+  await run(21);
+  assert.equal(rechecked(), undefined);
+  assert.equal(posts.length, 3);
+  const late = [423, 626].map((seconds) => ({
+    ...event("late" + seconds, start + seconds),
+    duration: seconds * 1000,
+  }));
+  globalThis.fetch.mock.mockImplementationOnce(
+    async () => Response.json({ result: [original, ...late] }),
+    globalThis.fetch.mock.callCount() + 2,
+  );
+  await run(22);
+  const regular = JSON.parse(posts.at(-2).body);
+  const repair = JSON.parse(posts.at(-1).body);
+  assert.equal(repair.revision, regular.revision);
+  assert.equal(repair.revision, now + 22 * minute);
+  assert.equal(repair.windows[0].start, start);
+  assert.equal(repair.windows.length, 7);
+  assert.equal(repair.windows[0].metrics[0].requests, 3);
+  assert.deepEqual(repair.windows[1].metrics, []);
+  assert.equal(rechecked(), now);
+  assert.equal(cursor(), now + 20 * minute);
+  await run(31);
+  assert.equal(posts.length, 6);
+  await run(32);
+  assert.equal(posts.length, 8);
+  const q = log.at(-1)[0].searchParams;
+  assert.equal(Date.parse(q.get("start_date")), now);
+  assert.equal(Date.parse(q.get("end_date")), now + 10 * minute);
+  assert.equal(rechecked(), now + 10 * minute);
+});
+
+test("a rejected recheck preserves normal progress and retries with a new revision", async (t) => {
+  const { db, run, cursor, rechecked, posts } = setup(t);
+  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
+    "sample",
+    "demo",
+    now - 90 * minute,
+    now - 3 * minute,
+  );
+  globalThis.fetch.mock.mockImplementationOnce(
+    async () => new Response(null, { status: 503 }),
+    3,
+  );
+  await assert.rejects(run(), /Failed gateway/);
+  assert.equal(cursor(), now - 2 * minute);
+  assert.equal(rechecked(), undefined);
+  await run(1);
+  assert.equal(rechecked(), now - 80 * minute);
+  assert.equal(JSON.parse(posts.at(-1).body).revision, now + minute);
+  await run(2);
+  assert.equal(rechecked(), now - 70 * minute);
+  assert.equal(cursor(), now);
+});
+
+test("rechecks stop at confirmed progress and a delayed acknowledgement cannot rewind them", async (t) => {
+  const { db, run, cursor, rechecked, posts } = setup(t);
+  const from = now - 99 * minute;
+  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
+    "sample",
+    "demo",
+    from,
+    from + 5 * minute,
+  );
+  db.prepare("INSERT INTO agent_recheck VALUES(?,?,?)").run(
+    "sample",
+    "demo",
+    now - 90 * minute,
+  );
+  await run();
+  assert.equal(cursor(), now - 82 * minute);
+  assert.equal(rechecked(), cursor());
+  assert.equal(JSON.parse(posts.at(-1).body).windows.length, 8);
+  globalThis.fetch.mock.mockImplementationOnce(async () => {
+    db.prepare("UPDATE agent_recheck SET rechecked_until=?").run(
+      now - 70 * minute,
+    );
+    return new Response(null, { status: 204 });
+  }, 7);
+  await run(1);
+  assert.equal(rechecked(), now - 70 * minute);
+});
 
 test("signed v1 payload, closed minutes, late overlap and empty windows", async (t) => {
   const { env, run, posts, cursor } = setup(t);
@@ -209,7 +307,11 @@ test("invalid destination fails before any request", async (t) => {
 
 for (const [code, index, response] of [
   ["LOG_HTTP_302", 0, () => Response.redirect("https://other.invalid/", 302)],
-  ["INGEST_HTTP_307", 1, () => Response.redirect("https://other.invalid/", 307)],
+  [
+    "INGEST_HTTP_307",
+    1,
+    () => Response.redirect("https://other.invalid/", 307),
+  ],
   ["LOG_HTTP_403", 0, () => new Response("private", { status: 403 })],
   ["INGEST_HTTP_401", 1, () => new Response("private", { status: 401 })],
   [
