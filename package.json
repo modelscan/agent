@@ -1,0 +1,14 @@
+{
+  "name": "@modelscan/agent",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "demo": "node examples/offline.mjs",
+    "test": "node --test",
+    "check": "npm test && npm run demo"
+  }
+}

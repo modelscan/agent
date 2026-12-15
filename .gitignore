@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.cloudflare/
+.wrangler/
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.key
+*.pem
+*.log
+*.sqlite*
+.DS_Store
