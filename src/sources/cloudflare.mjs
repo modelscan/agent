@@ -1,7 +1,96 @@
-// Only project fields used by the aggregate. Never pass through the log object.
+const pageSize = 50;
+
+function tokenCount(value) {
+  const count = Number(value ?? 0);
+  if (!Number.isSafeInteger(count) || count < 0)
+    throw Error("Invalid token count");
+  return count;
+}
+
+function dimension(value) {
+  if (!value) return "unknown";
+  if (typeof value !== "string") throw Error("Invalid metric dimension");
+  return value;
+}
+
+// The log ID stays in the pagination map. Never retain a raw record.
 export function cloudflareEvent(record) {
   if (typeof record?.success !== "boolean") {
     throw new TypeError("Expected a boolean success flag");
   }
-  return { success: record.success };
+  const ts = Date.parse(record.created_at);
+  if (!Number.isFinite(ts)) throw Error("Invalid log timestamp");
+  const cost = record.cost;
+  const nano =
+    cost == null || cost === "" || !Number.isFinite(Number(cost))
+      ? null
+      : Math.round(Number(cost) * 1e9);
+  if (nano !== null && (!Number.isSafeInteger(nano) || nano < 0)) {
+    throw Error("Invalid cost");
+  }
+  return {
+    ts,
+    provider: dimension(record.provider),
+    model: dimension(record.model),
+    success: record.success,
+    input: tokenCount(record.tokens_in),
+    output: tokenCount(record.tokens_out),
+    nano,
+  };
+}
+
+async function list(env, gateway, start, end, page) {
+  const query = new URLSearchParams({
+    page: String(page),
+    per_page: String(pageSize),
+    order_by: "created_at",
+    order_by_direction: "desc",
+    start_date: new Date(start).toISOString(),
+    end_date: new Date(end).toISOString(),
+  });
+  const url =
+    "https://api.cloudflare.com/client/v4/accounts/" +
+    encodeURIComponent(env.ACCOUNT_ID) +
+    "/ai-gateway/gateways/" +
+    encodeURIComponent(gateway) +
+    "/logs?" +
+    query;
+  const response = await fetch(url, {
+    headers: {
+      Authorization: "Bearer " + env.METADATA_TOKEN,
+      Accept: "application/json",
+      "User-Agent": "ModelScan-Agent/1.0",
+    },
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+  });
+  if (response.status !== 200) throw Error("Log fetch failed");
+  const data = await response.json();
+  if (data?.success === false || !Array.isArray(data?.result)) {
+    throw Error("Invalid log page");
+  }
+  return data.result;
+}
+
+export async function collect(env, gateway, start, end) {
+  const rows = new Map();
+  for (let page = 1; ; page++) {
+    const batch = await list(env, gateway, start, end, page);
+    let duplicate = false;
+    for (const record of batch) {
+      if (!record?.id) throw Error("Missing log ID");
+      const event = cloudflareEvent(record);
+      if (event.ts < start || event.ts >= end) continue;
+      if (rows.has(record.id)) duplicate = true;
+      rows.set(record.id, event);
+    }
+    if (duplicate || page >= 20) {
+      if (end - start <= 1000) throw Error("Unstable pagination");
+      const mid = Math.floor((start + end) / 2);
+      const left = await collect(env, gateway, start, mid);
+      const right = await collect(env, gateway, mid, end);
+      return left.concat(right);
+    }
+    if (batch.length < pageSize) return Array.from(rows.values());
+  }
 }
