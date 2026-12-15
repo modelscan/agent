@@ -1,7 +1,8 @@
 # ModelScan Agent
 
 ModelScan Agent is a self-hosted collector for AI gateway metrics. The first
-target is Cloudflare AI Gateway running alongside a scheduled Cloudflare Worker.
+planned integration uses a scheduled Cloudflare Worker to read metrics from
+Cloudflare AI Gateway.
 
 **Development status**
 
@@ -41,3 +42,7 @@ reports. Per-request data and billing information require separate opt-in.
 
 Scheduled collection, authenticated delivery and retries are still to come.
 Keep examples and test fixtures synthetic.
+
+## License
+
+[Apache License 2.0](LICENSE)

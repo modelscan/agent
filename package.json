@@ -1,6 +1,8 @@
 {
   "name": "@modelscan/agent",
   "version": "0.0.0",
+  "license": "Apache-2.0",
+  "repository": "github:modelscan/agent",
   "private": true,
   "type": "module",
   "engines": {
