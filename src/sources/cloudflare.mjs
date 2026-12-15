@@ -1,3 +1,5 @@
+import { checkedFetch } from "../diagnostics.mjs";
+
 const pageSize = 50;
 
 function tokenCount(value) {
@@ -55,16 +57,20 @@ async function list(env, gateway, start, end, page) {
     encodeURIComponent(gateway) +
     "/logs?" +
     query;
-  const response = await fetch(url, {
-    headers: {
-      Authorization: "Bearer " + env.METADATA_TOKEN,
-      Accept: "application/json",
-      "User-Agent": "ModelScan-Agent/1.0",
+  const response = await checkedFetch(
+    "LOG",
+    url,
+    {
+      headers: {
+        Authorization: "Bearer " + env.METADATA_TOKEN,
+        Accept: "application/json",
+        "User-Agent": "ModelScan-Agent/1.0",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
     },
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-  });
-  if (response.status !== 200) throw Error("Log fetch failed");
+    200,
+  );
   const data = await response.json();
   if (data?.success === false || !Array.isArray(data?.result)) {
     throw Error("Invalid log page");

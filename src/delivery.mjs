@@ -1,3 +1,5 @@
+import { checkedFetch } from "./diagnostics.mjs";
+
 const encoder = new TextEncoder();
 
 export function batches(source_id, gateway, revision, windows) {
@@ -42,16 +44,20 @@ export async function send(env, body) {
   const signature = Array.from(new Uint8Array(digest), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
-  const res = await fetch(env.ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Agent-Timestamp": timestamp,
-      "X-Agent-Signature": signature,
+  await checkedFetch(
+    "INGEST",
+    env.ENDPOINT,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-Timestamp": timestamp,
+        "X-Agent-Signature": signature,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      body,
     },
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-    body,
-  });
-  if (res.status !== 204) throw Error("Ingest rejected");
+    204,
+  );
 }

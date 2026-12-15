@@ -206,3 +206,59 @@ test("invalid destination fails before any request", async (t) => {
   assert.equal(globalThis.fetch.mock.callCount(), 0);
   assert.equal(worker.fetch, undefined);
 });
+
+for (const [code, index, response] of [
+  ["LOG_HTTP_403", 0, () => new Response("private", { status: 403 })],
+  ["INGEST_HTTP_401", 1, () => new Response("private", { status: 401 })],
+  [
+    "LOG_NETWORK",
+    0,
+    () => {
+      throw Error("private URL");
+    },
+  ],
+  [
+    "INGEST_NETWORK",
+    1,
+    () => {
+      throw Error("private credentials");
+    },
+  ],
+  ["LOG_VALIDATION", 0, () => new Response("private invalid JSON")],
+  ["LOG_HTTP", 0, () => ({ status: "403 private" })],
+]) {
+  test("private diagnostics return only " + code, async (t) => {
+    const { env, run, cursor } = setup(t);
+    const failures = [];
+    env.onFailure = async (...args) => {
+      await new Promise((resolve) => setImmediate(resolve));
+      failures.push(args);
+      throw Error("private callback data");
+    };
+    globalThis.fetch.mock.mockImplementationOnce(async () => response(), index);
+    await assert.rejects(run(), { message: "Failed gateway syncs: 1/1" });
+    assert.deepEqual(failures, [["demo", code]]);
+    assert.equal(cursor(), null);
+    await run(1);
+    assert.equal(failures.length, 1);
+  });
+}
+
+test("a progress write failure is attributed only to the affected gateway", async (t) => {
+  const { env, run, cursor } = setup(t);
+  env.GATEWAYS = "demo,other";
+  const failures = [];
+  env.onFailure = (...args) => failures.push(args);
+  const prepare = env.DB.prepare;
+  env.DB.prepare = (sql) => ({
+    bind(...args) {
+      if (sql.startsWith("UPDATE") && args[2] === "demo")
+        throw Error("private SQL");
+      return prepare(sql).bind(...args);
+    },
+  });
+  await assert.rejects(run(), { message: "Failed gateway syncs: 1/2" });
+  assert.deepEqual(failures, [["demo", "PROGRESS_WRITE"]]);
+  assert.equal(cursor(), null);
+  assert.equal(cursor("other"), now - 2 * minute);
+});

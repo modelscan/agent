@@ -99,6 +99,26 @@ return HTTP 204 after committing the batch. Redirects are disabled.
   again and signing a new request. Retention and late arrivals outside the
   overlap can limit recovery. Monitor Worker failures and stalled checkpoints.
 
+## Local diagnostics
+
+A private scheduler wrapper can supply an optional function
+`env.onFailure(gateway, code)` when calling `worker.scheduled(event, env)`.
+The Worker awaits it once per failed gateway. Use the gateway only as a
+local lookup key. Keep the callback fast and avoid logging identifiers.
+Callback failures do not change the aggregate failure count. Without the
+hook the scheduler still reports only the number of failed gateways.
+
+| Code | Stage |
+| --- | --- |
+| `PROGRESS_READ`, `PROGRESS_INIT`, `PROGRESS_WRITE` | Checkpoint lookup, initialization or acknowledgement |
+| `LOG_NETWORK`, `INGEST_NETWORK` | Fetch failed before a response, including timeouts and refused redirects |
+| `LOG_HTTP_403`, `INGEST_HTTP_401` | Examples of unsuccessful responses. The suffix is the HTTP status, omitted if invalid |
+| `LOG_VALIDATION`, `METRICS_VALIDATION`, `BATCH_VALIDATION` | Log decoding or pagination, aggregation, or payload construction |
+| `SIGNING` | Request signing |
+
+Preflight configuration failures happen before per-gateway processing.
+Diagnostics never enter the signed payload.
+
 ## License
 
 [Apache License 2.0](LICENSE)
