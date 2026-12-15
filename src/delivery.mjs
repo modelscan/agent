@@ -54,7 +54,7 @@ export async function send(env, body) {
         "X-Agent-Timestamp": timestamp,
         "X-Agent-Signature": signature,
       },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(15000),
       body,
     },

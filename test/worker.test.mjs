@@ -82,7 +82,7 @@ test("signed v1 payload, closed minutes, late overlap and empty windows", async 
     event("after", start + 5 * minute),
   ];
   globalThis.fetch.mock.mockImplementationOnce(async (url, opts) => {
-    assert.equal(opts.redirect, "error");
+    assert.equal(opts.redirect, "manual");
     assert.equal(opts.headers.Authorization, "Bearer " + env.METADATA_TOKEN);
     assert.equal(
       new URL(url).pathname,
@@ -94,7 +94,7 @@ test("signed v1 payload, closed minutes, late overlap and empty windows", async 
   assert.equal(posts.length, 1);
   const { headers, body, redirect } = posts[0];
   const ts = String(now / 1000);
-  assert.equal(redirect, "error");
+  assert.equal(redirect, "manual");
   assert.deepEqual(headers, {
     "Content-Type": "application/json",
     "X-Agent-Timestamp": ts,
@@ -208,6 +208,8 @@ test("invalid destination fails before any request", async (t) => {
 });
 
 for (const [code, index, response] of [
+  ["LOG_HTTP_302", 0, () => Response.redirect("https://other.invalid/", 302)],
+  ["INGEST_HTTP_307", 1, () => Response.redirect("https://other.invalid/", 307)],
   ["LOG_HTTP_403", 0, () => new Response("private", { status: 403 })],
   ["INGEST_HTTP_401", 1, () => new Response("private", { status: 401 })],
   [

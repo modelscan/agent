@@ -66,7 +66,7 @@ async function list(env, gateway, start, end, page) {
         Accept: "application/json",
         "User-Agent": "ModelScan-Agent/1.0",
       },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(15000),
     },
     200,
