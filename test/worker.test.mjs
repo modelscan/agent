@@ -166,6 +166,37 @@ test("rechecks stop at confirmed progress and a delayed acknowledgement cannot r
   assert.equal(rechecked(), now - 70 * minute);
 });
 
+test("final pass replays minutes after 60 minutes and retries unacknowledged windows", async (t) => {
+  const { db, posts, run } = setup(t);
+  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
+    "sample",
+    "demo",
+    now - 120 * minute,
+    now - 2 * minute,
+  );
+  db.prepare("INSERT INTO agent_recheck VALUES(?,?,?)").run(
+    "sample",
+    "demo",
+    now - 20 * minute,
+  );
+  globalThis.fetch.mock.mockImplementationOnce(
+    async () => new Response(null, { status: 503 }),
+    1,
+  );
+  await assert.rejects(run(), /Failed gateway/);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM agent_final_scan").get().n,
+    0,
+  );
+  await run(1);
+  const w = JSON.parse(posts.at(-1).body).windows;
+  assert.equal(w[0].start, now - 80 * minute);
+  assert.equal(w.at(-1).start, now - 71 * minute);
+  assert.equal(
+    db.prepare("SELECT rechecked_until t FROM agent_final_scan").get().t,
+    now - 70 * minute,
+  );
+});
 test("signed v1 payload, closed minutes, late overlap and empty windows", async (t) => {
   const { env, run, posts, cursor } = setup(t);
   const rows = [

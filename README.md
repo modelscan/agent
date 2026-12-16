@@ -27,7 +27,7 @@ to preview the payload alone. Both commands run offline with no credentials.
 4. Set the cron trigger to `* * * * *` (once per minute).
 
 Before upgrading an existing deployment, reapply [schema.sql](schema.sql)
-to its D1 database to add `agent_recheck`. The schema preserves existing
+to its D1 database to add `agent_recheck` and `agent_final_scan`. The schema preserves existing
 checkpoints. The Worker never creates or alters tables at runtime.
 
 | Binding | Type | Purpose |
@@ -103,6 +103,10 @@ return HTTP 204 after committing the batch. Redirects are disabled.
   again and signing a new request. Monitor Worker failures and stalled checkpoints.
 
 ## Late arrivals
+
+An additional final scan covers [B - 70 minutes, B - 60 minutes) to catch
+logs finalized around 50 minutes after creation. It uses its own persistent
+checkpoint and starts with the most recent eligible interval on upgrade.
 
 After regular sync succeeds, each gateway rechecks previously confirmed
 minutes for late logs. Round the two-minute delayed cutoff down to the nearest

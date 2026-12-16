@@ -12,3 +12,9 @@ CREATE TABLE IF NOT EXISTS agent_recheck (
   rechecked_until INTEGER NOT NULL,
   PRIMARY KEY (source_id, gateway)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS agent_final_scan (
+  source_id TEXT NOT NULL,
+  gateway TEXT NOT NULL,
+  rechecked_until INTEGER NOT NULL,
+  PRIMARY KEY (source_id, gateway)
+) WITHOUT ROWID;

@@ -87,29 +87,35 @@ async function sync(env, gateway, revision) {
     }
 
     const step = 10 * minute;
-    const due = Math.min(confirmed, Math.floor(limit / step) * step - 2 * step);
-    if (due <= mark.initial_start) return;
-    stage = "RECHECK_READ";
-    const prior = await query(
-      "SELECT rechecked_until FROM agent_recheck WHERE source_id=? AND gateway=?",
-    ).first();
-    const start = Math.max(
-      mark.initial_start,
-      prior?.rechecked_until ?? mark.initial_start,
-    );
-    if (start >= due) return;
-    // Catch up one aligned interval per tick, including partial first intervals.
-    const end = Math.min(due, (Math.floor(start / step) + 1) * step);
-    await publish(start, end, async (until) => {
-      stage = "RECHECK_WRITE";
-      await env.DB.prepare(
-        `INSERT INTO agent_recheck(source_id,gateway,rechecked_until) VALUES(?,?,?)
+    async function repair(table, delay) {
+      const boundary = Math.floor(limit / step) * step - delay * step;
+      const due = Math.min(confirmed, boundary);
+      if (due <= mark.initial_start) return;
+      stage = "RECHECK_READ";
+      const prior = await query(
+        `SELECT rechecked_until FROM ${table} WHERE source_id=? AND gateway=?`,
+      ).first();
+      const start = Math.max(
+        mark.initial_start,
+        prior?.rechecked_until ??
+          (delay === 6 ? boundary - step : mark.initial_start),
+      );
+      if (start >= due) return;
+      // Catch up one aligned interval per tick, including partial first intervals.
+      const end = Math.min(due, (Math.floor(start / step) + 1) * step);
+      await publish(start, end, async (until) => {
+        stage = "RECHECK_WRITE";
+        await env.DB.prepare(
+          `INSERT INTO ${table}(source_id,gateway,rechecked_until) VALUES(?,?,?)
          ON CONFLICT(source_id,gateway) DO UPDATE SET rechecked_until=excluded.rechecked_until
-         WHERE excluded.rechecked_until > agent_recheck.rechecked_until`,
-      )
-        .bind(env.SOURCE_ID, gateway, until)
-        .run();
-    });
+         WHERE excluded.rechecked_until > ${table}.rechecked_until`,
+        )
+          .bind(env.SOURCE_ID, gateway, until)
+          .run();
+      });
+    }
+    await repair("agent_recheck", 2);
+    await repair("agent_final_scan", 6);
   } catch (error) {
     if (typeof env.onFailure === "function") {
       await reportFailure(env, gateway, stage, error);
