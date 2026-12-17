@@ -11,6 +11,14 @@
   "scripts": {
     "demo": "node examples/offline.mjs",
     "test": "node --test",
-    "check": "npm test && npm run demo"
+    "check": "npm test && npm run demo",
+    "build": "vite build",
+    "deploy:check": "cf deploy --dry-run",
+    "receiver": "node examples/receiver.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.3",
+    "cf": "1.1.0",
+    "vite": "8.4.3"
   }
 }

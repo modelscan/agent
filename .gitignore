@@ -12,3 +12,5 @@ coverage/
 *.log
 *.sqlite*
 .DS_Store
+
+*.sqlite-*
