@@ -1,148 +1,133 @@
-# ModelScan Agent
+# ModelScan Meter
 
-ModelScan Agent runs as a scheduled Cloudflare Worker. It reads Cloudflare AI
-Gateway log metadata for selected gateways and sends signed, per-minute
-aggregates to an operator-configured HTTPS receiver. The Worker has no HTTP
-handler, remote configuration or billing integration.
+A stateless, scheduled Cloudflare Worker for Cloudflare AI Gateway. It sends
+signed, per-minute usage summaries to your HTTPS receiver. One Worker, one
+cron trigger, no local database, KV, queue, HTTP handler or remote control.
+Billing is optional and disabled by default.
 
-## Run locally
+## Try it offline
 
-Use Node.js 24. The example and tests have no external dependencies.
+Use Node.js 24. No credentials or package installation are needed.
 
 ```sh
-git clone https://github.com/modelscan/agent.git
-cd agent
+git clone https://github.com/modelscan/meter.git
+cd meter
 npm run check
 ```
 
-The check runs the tests and prints a synthetic v1 payload. Run `npm run demo`
-to preview the payload alone. Both commands run offline with no credentials.
+This runs the tests and prints a synthetic v2 usage payload. Run
+`npm run demo` for just the payload.
 
-## Configure the Worker
+## Deploy
 
-1. Set the module entrypoint to [src/worker.mjs](src/worker.mjs).
-2. Apply [schema.sql](schema.sql) to a dedicated D1 database and bind it as `DB`.
-3. Register a unique source and signing key with your receiver. Configure the
-   following bindings in your own deployment. Keep secrets out of source control.
-4. Set the cron trigger to `* * * * *` (once per minute).
+1. Pair a unique source ID, gateway allowlist and random signing key with
+   a receiver that supports the v2 contract below.
+2. Use [src/worker.mjs](src/worker.mjs) as the Worker module entrypoint.
+   Configure the following bindings privately. Set a single cron schedule
+   of `* * * * *` and disable public routes and preview URLs.
+3. Check receipt of completed minutes and monitor execution failures.
+   An empty minute explicitly reports zero traffic. A missing minute has
+   unknown traffic.
 
-Before upgrading an existing deployment, reapply [schema.sql](schema.sql)
-to its D1 database to add `agent_recheck` and `agent_final_scan`. The schema preserves existing
-checkpoints. The Worker never creates or alters tables at runtime.
-
-| Binding | Type | Purpose |
-| --- | --- | --- |
-| `ACCOUNT_ID` | Variable | Account containing the gateways |
-| `METADATA_TOKEN` | Secret | Account-scoped token with AI Gateway Metadata Read |
-| `SIGNING_KEY` | Secret | Random shared string, used as raw UTF-8 without trimming or base64 decoding |
-| `SOURCE_ID` | Variable | Stable receiver-issued source identifier, unique per account |
-| `GATEWAYS` | Variable | Comma-separated gateway IDs, explicit allowlist |
-| `ENDPOINT` | Variable | Full URL such as `https://receiver.invalid/api/ingest/v1` |
-
-Keep the account, receiver and source ID paired. Use a fresh source ID when
-switching accounts. The allowlist controls collection within the Agent. Treat the
-Cloudflare credential as account-wide. The receiver sees source and gateway IDs,
-provider and model names, minute timestamps and counters. Log IDs are used
-locally for pagination. Request and response content, custom metadata and
-credentials are excluded from the report.
-
-## Ingest v1
-
-Each POST uses `Content-Type: application/json` and carries one gateway.
-The sample below includes one failed call with no price and a minute with
-zero traffic.
-
-```json
-{
-  "version": 1,
-  "source_id": "sample",
-  "gateway": "demo",
-  "revision": 1767225840000,
-  "windows": [
-    {
-      "start": 1767225600000,
-      "metrics": [{
-        "provider": "example",
-        "model": "demo",
-        "requests": 3,
-        "failures": 1,
-        "input_tokens": 30,
-        "output_tokens": 10,
-        "cost_nano_usd": 2000000,
-        "unpriced_requests": 1
-      }]
-    },
-    {"start": 1767225660000, "metrics": []}
-  ]
-}
-```
-
-`X-Agent-Timestamp` is the decimal Unix time in seconds at send time.
-`X-Agent-Signature` is the lowercase hex HMAC-SHA256 of the timestamp,
-a literal period, and the exact UTF-8 JSON request body, in that order.
-Verify against the raw body before reserializing. Bind the key to the claimed
-source and enforce a timestamp freshness policy. The receiver should only
-return HTTP 204 after committing the batch. Redirects are disabled.
-
-## Window semantics
-
-- Each window covers `[start, start + 60000)` in UTC milliseconds.
-  `revision` is the collection time in Unix milliseconds. Replace the entire
-  window keyed by source, gateway and start only when the revision increases.
-  Acknowledge previously committed duplicates with 204. Never sum revisions.
-- The Agent leaves two minutes for log ingestion, initially scans five complete
-  minutes, then overlaps three minutes. Each regular scan processes up to 15 minutes per
-  gateway. Batches split at minute boundaries to stay within 256 KiB.
-  A single oversized minute fails the run for that gateway.
-- Costs are rounded to integer nanodollars per request before aggregation.
-  Unpriced requests count toward traffic but contribute no cost. An empty
-  metrics array represents a successful scan with no records. Treat missing
-  windows as unknown.
-- D1 stores the initial start and the end of the last confirmed batch per
-  source and gateway. Failures retry on the next tick by reading the source
-  again and signing a new request. Monitor Worker failures and stalled checkpoints.
-
-## Late arrivals
-
-An additional final scan covers [B - 70 minutes, B - 60 minutes) to catch
-logs finalized around 50 minutes after creation. It uses its own persistent
-checkpoint and starts with the most recent eligible interval on upgrade.
-
-After regular sync succeeds, each gateway rechecks previously confirmed
-minutes for late logs. Round the two-minute delayed cutoff down to the nearest
-ten-minute boundary B. In steady state, the Agent revisits
-`[B - 30 minutes, B - 20 minutes)` once per ten-minute interval. For example,
-at 12:02 UTC it rescans 11:30 through 11:39 UTC.
-
-The first recheck starts at `agent_progress.initial_start`. Backlogs advance
-by at most one aligned ten-minute interval per tick, clipped to
-`confirmed_until`. Empty ranges are skipped. Rechecks send full replacement
-windows including zero-traffic minutes, with the current run's revision.
-Only a 204 advances `agent_recheck.rechecked_until` for that source and gateway.
-Older acknowledgements cannot rewind it. A failed recheck leaves regular
-progress intact. Logs arriving after the recheck or outside upstream
-retention can still be missed.
-
-## Local diagnostics
-
-A private scheduler wrapper can supply an optional function
-`env.onFailure(gateway, code)` when calling `worker.scheduled(event, env)`.
-The Worker awaits it once per failed gateway. Use the gateway only as a
-local lookup key. Keep the callback fast and avoid logging identifiers.
-Callback failures do not change the aggregate failure count. Without the
-hook the scheduler still reports only the number of failed gateways.
-
-| Code | Stage |
+| Binding | Purpose |
 | --- | --- |
-| `PROGRESS_READ`, `PROGRESS_INIT`, `PROGRESS_WRITE` | Checkpoint lookup, initialization or acknowledgement |
-| `RECHECK_READ`, `RECHECK_WRITE` | Late-arrival checkpoint lookup or acknowledgement |
-| `LOG_NETWORK`, `INGEST_NETWORK` | Fetch failed before a response, including timeouts and refused redirects |
-| `LOG_HTTP_403`, `INGEST_HTTP_401` | Examples of unsuccessful responses. The suffix is the HTTP status, omitted if invalid |
-| `LOG_VALIDATION`, `METRICS_VALIDATION`, `BATCH_VALIDATION` | Log decoding or pagination, aggregation, or payload construction |
-| `SIGNING` | Request signing |
+| ACCOUNT_ID | Cloudflare account to read |
+| METADATA_TOKEN | Secret. AI Gateway Metadata Read restricted to this account |
+| SIGNING_KEY | Secret. Random shared string used as raw UTF-8 |
+| SOURCE_ID | Stable ID registered with your receiver |
+| GATEWAYS | Comma-separated gateway allowlist |
+| ENDPOINT | Full usage URL such as https://receiver.invalid/api/ingest/v2 |
+| BILLING_ENABLED | Optional. Only the boolean true or the string `true` enables billing |
 
-Preflight configuration failures happen before per-gateway processing.
-Diagnostics never enter the signed payload.
+The gateway allowlist is enforced locally. Treat the token as account-wide.
+For stronger segregation, deploy in an account dedicated to these gateways.
+A receiver can see source, gateway, provider and model names. Log IDs stay
+in memory for pagination. Prompts, responses, raw rejection messages, custom
+metadata and provider secrets are excluded.
+
+## Scheduling and gaps
+
+All times are UTC. The cutoff is the scheduled minute rounded down minus
+two minutes. Every tick reads four complete minutes ending at that cutoff.
+In each quarter hour of cutoff time, Meter also performs the following work.
+
+| Minute within quarter | Extra read |
+| --- | --- |
+| 0 through 7 | One preceding 15-minute block per tick, newest first, spanning two hours. The first block omits minutes in the live read. |
+| 8 | A 15-minute block starting six hours before the quarter |
+| 9 | A 15-minute block starting 23 hours 45 minutes before the quarter |
+| 10 through 14 | Live read only |
+
+This spreads catch-up work across ticks. At low traffic this uses 25 log
+GETs per gateway per quarter hour. More pages, retries or split intervals
+increase the cost. Each read counts its own log GETs. Failed transfers cannot
+report their cost. Monitor provider-side usage for an independent total.
+
+Meter has no durable retry queue. Scheduled replays depend on upstream
+retention, cron execution and receiver availability. For a remaining gap,
+an operator can invoke the exported `replay(env, start, end)` locally with
+UTC millisecond boundaries, in slices of up to 15 completed minutes within
+seven days. Check upstream retention before replaying. No network endpoint
+can request a replay.
+
+## Receiver contract
+
+Send JSON via POST with `X-Agent-Timestamp` (Unix seconds) and
+`X-Agent-Signature` (lowercase hex HMAC-SHA256 over the timestamp, a literal
+period and the exact JSON bytes). The receiver should check signature,
+timestamp freshness, version, route, source and allowlist. Only HTTP 204
+acknowledges a batch. Redirects are rejected.
+
+### Usage
+
+`/api/ingest/v2` takes version 2, source_id, gateway, revision (collection
+time in milliseconds), api_calls and windows. A batch contains at most 15
+whole minutes and 256 KiB. Split batches share a revision and report the
+GET count once, in the first batch. Count reads by source, gateway and
+revision. Replace the full minute only for a newer revision of the same
+source, gateway and start. Never add overlapping snapshots.
+
+Each window has a millisecond start and metrics grouped by provider and
+model. See [the demo](examples/offline.mjs) for the exact JSON shape.
+
+- requests, failures, input_tokens, output_tokens, cost_nano_usd and
+  unpriced_requests are independent counters. A missing price contributes
+  no known cost.
+- error_status counts only failures according to the upstream success flag,
+  grouped by three-digit HTTP status or unknown. insufficient_balance is
+  the subset of 402 failures explicitly attributed to insufficient balance.
+- duration_count and duration_sum_ms cover successful requests with a
+  valid duration rounded to integer milliseconds. Merge by summing counts
+  and sums before calculating the mean.
+- duration_histogram has 23 non-cumulative buckets. The first 22 use the
+  inclusive upper bounds in [summarize.mjs](src/core/summarize.mjs).
+  The last holds durations over 900000 ms. Sum corresponding buckets before
+  estimating percentiles. Display overflow as an open interval and zero
+  samples as unavailable.
+
+### Optional account billing
+
+Enabling billing shares **account-wide** financial information regardless
+of the gateway filter. Every even UTC minute a separate task reads balance,
+top-up settings and invoice history. It sends version 2, source_id, checked
+(Unix milliseconds), balance_nano_usd, threshold_cents, amount_cents,
+failed, truncated and invoices to `/api/ingest/billing/v2` on the same
+origin. The two settings can be null. The failed flag describes auto top-up.
+Each USD invoice includes id, issued (Unix milliseconds), origin, paid_cents
+and status. Deduplicate by source and invoice ID.
+
+History reads stop on incomplete pagination or after ten pages. A partial
+history or failed invoice read marks truncated and preserves the balance.
+Each report holds at most 100 invoices. Retain prior invoices on partial
+updates. Balance failures do not block usage. Monitor the two routes
+separately. Meter never changes billing settings.
+
+## Upgrading from Agent v1
+
+Keep v1 pinned while deploying v2 to an isolated receiver dataset. Compare
+at least 48 hours of settled minutes, missing minutes, costs, invoice IDs
+and read volume. Merge only one source of truth into financial reports.
+Keep v1 available for rollback until the migration is verified.
 
 ## License
 

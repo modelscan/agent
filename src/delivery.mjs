@@ -2,14 +2,15 @@ import { checkedFetch } from "./diagnostics.mjs";
 
 const encoder = new TextEncoder();
 
-export function batches(source_id, gateway, revision, windows) {
+export function batches(source_id, gateway, revision, windows, calls = 0) {
   const parts = [];
   for (let i = 0; i < windows.length;) {
     let count = Math.min(15, windows.length - i);
     while (count) {
       const group = windows.slice(i, i + count);
       const body = JSON.stringify({
-        version: 1,
+        version: 2,
+        api_calls: i === 0 ? calls : 0,
         source_id,
         gateway,
         revision,

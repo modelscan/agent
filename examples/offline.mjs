@@ -9,6 +9,8 @@ const sample = [true, false, true].map((success) =>
     provider: "example",
     model: "demo",
     success,
+    status_code: success ? 200 : 429,
+    duration: 625,
     tokens_in: 10,
     tokens_out: success ? 5 : 0,
     cost: success ? 0.001 : null,

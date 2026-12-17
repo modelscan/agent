@@ -26,6 +26,10 @@ export async function checkedFetch(stage, url, options, expected) {
 
 export async function reportFailure(env, gateway, stage, error) {
   const code = error instanceof RequestFailure ? error.code : stage;
+  if (typeof env.onFailure !== "function") {
+    console.warn(code);
+    return;
+  }
   try {
     await env.onFailure(gateway, code);
   } catch {

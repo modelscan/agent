@@ -30,11 +30,21 @@ export function cloudflareEvent(record) {
   if (nano !== null && (!Number.isSafeInteger(nano) || nano < 0)) {
     throw Error("Invalid cost");
   }
+  const status = String(record.status_code);
+  const raw = record.duration;
+  const ms =
+    typeof raw === "number" || (typeof raw === "string" && raw.trim())
+      ? Math.round(Number(raw))
+      : NaN;
   return {
     ts,
     provider: dimension(record.provider),
     model: dimension(record.model),
     success: record.success,
+    status: /^[1-5]\d\d$/.test(status) ? status : "unknown",
+    insufficient:
+      status === "402" && record.rejection_reason === "insufficient_balance",
+    duration: Number.isSafeInteger(ms) && Number(raw) >= 0 ? ms : null,
     input: tokenCount(record.tokens_in),
     output: tokenCount(record.tokens_out),
     nano,
@@ -64,7 +74,7 @@ async function list(env, gateway, start, end, page) {
       headers: {
         Authorization: "Bearer " + env.METADATA_TOKEN,
         Accept: "application/json",
-        "User-Agent": "ModelScan-Agent/1.0",
+        "User-Agent": "ModelScan-Meter/2.0",
       },
       redirect: "manual",
       signal: AbortSignal.timeout(15000),
@@ -78,9 +88,10 @@ async function list(env, gateway, start, end, page) {
   return data.result;
 }
 
-export async function collect(env, gateway, start, end) {
+export async function collect(env, gateway, start, end, stats = { calls: 0 }) {
   const rows = new Map();
   for (let page = 1; ; page++) {
+    stats.calls++;
     const batch = await list(env, gateway, start, end, page);
     let duplicate = false;
     for (const record of batch) {
@@ -93,8 +104,8 @@ export async function collect(env, gateway, start, end) {
     if (duplicate || page >= 20) {
       if (end - start <= 1000) throw Error("Unstable pagination");
       const mid = Math.floor((start + end) / 2);
-      const left = await collect(env, gateway, start, mid);
-      const right = await collect(env, gateway, mid, end);
+      const left = await collect(env, gateway, start, mid, stats);
+      const right = await collect(env, gateway, mid, end, stats);
       return left.concat(right);
     }
     if (batch.length < pageSize) return Array.from(rows.values());

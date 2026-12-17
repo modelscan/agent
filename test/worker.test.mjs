@@ -1,399 +1,269 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import worker from "../src/worker.mjs";
-import { minute } from "../src/core/summarize.mjs";
-import { collect } from "../src/sources/cloudflare.mjs";
+import worker, { ranges, replay } from "../src/worker.mjs";
+import { minute, bounds, summarize } from "../src/core/summarize.mjs";
+import { cloudflareEvent } from "../src/sources/cloudflare.mjs";
 
-const now = Date.UTC(2026, 0, 1, 1);
-const start = now - 7 * minute;
-const event = (id, ts) => ({
-  id,
-  created_at: new Date(ts).toISOString(),
-  provider: "example",
-  model: "demo",
+const tick = Date.UTC(2026, 0, 1, 12, 14);
+const event = { scheduledTime: tick };
+const row = {
+  id: "local-id",
   success: true,
-  cost: 0.123456789,
-  tokens_in: 5,
-  tokens_out: 2,
-});
-function setup(t) {
-  const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
-  t.after(() => db.close());
+  duration: 1500,
+  created_at: new Date(tick - 4 * minute).toISOString(),
+};
+const invoice = {
+  id: "i",
+  currency: "usd",
+  created: 1700000000,
+  status: "paid",
+  amount_paid: 10500,
+  invoice_origin: "manual",
+  url: "private",
+};
+function setup(
+  t,
+  {
+    logs = () => [row],
+    ack = 204,
+    balance = { balance: -0.25 },
+    pages = [{ invoices: [invoice] }],
+  } = {},
+) {
+  t.mock.method(Date, "now", () => tick);
+  const errors = [],
+    posts = [],
+    reads = [];
   const env = {
-    ACCOUNT_ID: "sample",
-    METADATA_TOKEN: "local-only",
-    SIGNING_KEY: " raw-\u00e9 ",
+    ACCOUNT_ID: "acct",
     SOURCE_ID: "sample",
+    METADATA_TOKEN: "read-key",
+    SIGNING_KEY: "test key",
     GATEWAYS: "demo",
-    ENDPOINT: "https://receiver.invalid/api/ingest/v1",
-    DB: {
-      prepare(sql) {
-        const stmt = db.prepare(sql);
-        return {
-          bind(...args) {
-            return {
-              run: () => stmt.run(...args),
-              first: () => stmt.get(...args),
-            };
-          },
-        };
-      },
+    ENDPOINT: "https://receiver.invalid/api/ingest/v2",
+    onFailure(g, code) {
+      errors.push([g, code]);
     },
   };
-  const log = [],
-    posts = [];
-  let clock = now;
-  t.mock.method(Date, "now", () => clock);
-  t.mock.method(globalThis, "fetch", async (url, opts) => {
-    if (opts.method === "POST") {
-      posts.push(opts);
-      assert.equal(url, env.ENDPOINT);
-      return new Response(null, { status: 204 });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const u = new URL(url);
+    if (options.method === "POST") {
+      posts.push({ u, options, body: JSON.parse(options.body) });
+      return new Response(null, { status: ack });
     }
-    log.push([new URL(url), opts]);
-    return Response.json({ result: [] });
+    reads.push({ u, options });
+    const value = u.pathname.endsWith("credit-balance")
+      ? balance
+      : u.pathname.endsWith("invoice-history")
+        ? pages.shift()
+        : logs(u);
+    if (typeof value === "number")
+      return new Response("private", { status: value });
+    return Response.json({ success: true, result: value });
   });
-  const run = async (offset = 0) => {
-    clock = now + offset * minute;
-    await worker.scheduled({}, env);
+  return {
+    reads,
+    posts,
+    errors,
+    env,
+    run: (e = event) => worker.scheduled(e, env),
   };
-  const cursor = (id = "demo") =>
-    db
-      .prepare("SELECT confirmed_until FROM agent_progress WHERE gateway=?")
-      .get(id)?.confirmed_until;
-  const rechecked = (id = "demo") =>
-    db
-      .prepare(
-        "SELECT rechecked_until FROM agent_recheck WHERE source_id=? AND gateway=?",
-      )
-      .get(env.SOURCE_ID, id)?.rechecked_until;
-  return { env, log, posts, run, cursor, db, rechecked };
 }
 
-test("late logs replace full minutes on aligned ten-minute boundaries", async (t) => {
-  const { run, posts, cursor, rechecked, log } = setup(t);
-  const original = event("fast", start);
-  globalThis.fetch.mock.mockImplementationOnce(async () =>
-    Response.json({ result: [original] }),
-  );
-  await run();
-  assert.equal(JSON.parse(posts[0].body).windows[0].metrics[0].requests, 1);
-  await run(12);
-  await run(21);
-  assert.equal(rechecked(), undefined);
-  assert.equal(posts.length, 3);
-  const late = [423, 626].map((seconds) => ({
-    ...event("late" + seconds, start + seconds),
-    duration: seconds * 1000,
-  }));
-  globalThis.fetch.mock.mockImplementationOnce(
-    async () => Response.json({ result: [original, ...late] }),
-    globalThis.fetch.mock.callCount() + 2,
-  );
-  await run(22);
-  const regular = JSON.parse(posts.at(-2).body);
-  const repair = JSON.parse(posts.at(-1).body);
-  assert.equal(repair.revision, regular.revision);
-  assert.equal(repair.revision, now + 22 * minute);
-  assert.equal(repair.windows[0].start, start);
-  assert.equal(repair.windows.length, 7);
-  assert.equal(repair.windows[0].metrics[0].requests, 3);
-  assert.deepEqual(repair.windows[1].metrics, []);
-  assert.equal(rechecked(), now);
-  assert.equal(cursor(), now + 20 * minute);
-  await run(31);
-  assert.equal(posts.length, 6);
-  await run(32);
-  assert.equal(posts.length, 8);
-  const q = log.at(-1)[0].searchParams;
-  assert.equal(Date.parse(q.get("start_date")), now);
-  assert.equal(Date.parse(q.get("end_date")), now + 10 * minute);
-  assert.equal(rechecked(), now + 10 * minute);
-});
-
-test("a rejected recheck preserves normal progress and retries with a new revision", async (t) => {
-  const { db, run, cursor, rechecked, posts } = setup(t);
-  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
-    "sample",
-    "demo",
-    now - 90 * minute,
-    now - 3 * minute,
-  );
-  globalThis.fetch.mock.mockImplementationOnce(
-    async () => new Response(null, { status: 503 }),
-    3,
-  );
-  await assert.rejects(run(), /Failed gateway/);
-  assert.equal(cursor(), now - 2 * minute);
-  assert.equal(rechecked(), undefined);
-  await run(1);
-  assert.equal(rechecked(), now - 80 * minute);
-  assert.equal(JSON.parse(posts.at(-1).body).revision, now + minute);
-  await run(2);
-  assert.equal(rechecked(), now - 70 * minute);
-  assert.equal(cursor(), now);
-});
-
-test("rechecks stop at confirmed progress and a delayed acknowledgement cannot rewind them", async (t) => {
-  const { db, run, cursor, rechecked, posts } = setup(t);
-  const from = now - 99 * minute;
-  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
-    "sample",
-    "demo",
-    from,
-    from + 5 * minute,
-  );
-  db.prepare("INSERT INTO agent_recheck VALUES(?,?,?)").run(
-    "sample",
-    "demo",
-    now - 90 * minute,
-  );
-  await run();
-  assert.equal(cursor(), now - 82 * minute);
-  assert.equal(rechecked(), cursor());
-  assert.equal(JSON.parse(posts.at(-1).body).windows.length, 8);
-  globalThis.fetch.mock.mockImplementationOnce(async () => {
-    db.prepare("UPDATE agent_recheck SET rechecked_until=?").run(
-      now - 70 * minute,
-    );
-    return new Response(null, { status: 204 });
-  }, 7);
-  await run(1);
-  assert.equal(rechecked(), now - 70 * minute);
-});
-
-test("final pass replays minutes after 60 minutes and retries unacknowledged windows", async (t) => {
-  const { db, posts, run } = setup(t);
-  db.prepare("INSERT INTO agent_progress VALUES(?,?,?,?)").run(
-    "sample",
-    "demo",
-    now - 120 * minute,
-    now - 2 * minute,
-  );
-  db.prepare("INSERT INTO agent_recheck VALUES(?,?,?)").run(
-    "sample",
-    "demo",
-    now - 20 * minute,
-  );
-  globalThis.fetch.mock.mockImplementationOnce(
-    async () => new Response(null, { status: 503 }),
-    1,
-  );
-  await assert.rejects(run(), /Failed gateway/);
-  assert.equal(
-    db.prepare("SELECT count(*) n FROM agent_final_scan").get().n,
-    0,
-  );
-  await run(1);
-  const w = JSON.parse(posts.at(-1).body).windows;
-  assert.equal(w[0].start, now - 80 * minute);
-  assert.equal(w.at(-1).start, now - 71 * minute);
-  assert.equal(
-    db.prepare("SELECT rechecked_until t FROM agent_final_scan").get().t,
-    now - 70 * minute,
-  );
-});
-test("signed v1 payload, closed minutes, late overlap and empty windows", async (t) => {
-  const { env, run, posts, cursor } = setup(t);
-  const rows = [
-    event("before", start - 1),
-    event("inside", start),
-    {
-      ...event("failed", start + 1),
-      success: false,
-      cost: null,
-      metadata: "private",
-    },
-    event("after", start + 5 * minute),
-  ];
-  globalThis.fetch.mock.mockImplementationOnce(async (url, opts) => {
-    assert.equal(opts.redirect, "manual");
-    assert.equal(opts.headers.Authorization, "Bearer " + env.METADATA_TOKEN);
-    assert.equal(
-      new URL(url).pathname,
-      "/client/v4/accounts/sample/ai-gateway/gateways/demo/logs",
-    );
-    return Response.json({ result: rows });
-  });
-  await run();
-  assert.equal(posts.length, 1);
-  const { headers, body, redirect } = posts[0];
-  const ts = String(now / 1000);
-  assert.equal(redirect, "manual");
-  assert.deepEqual(headers, {
-    "Content-Type": "application/json",
-    "X-Agent-Timestamp": ts,
-    "X-Agent-Signature": createHmac("sha256", env.SIGNING_KEY)
-      .update(ts + "." + body)
-      .digest("hex"),
-  });
-  const windows = Array.from({ length: 5 }, (_, i) => ({
-    start: start + i * minute,
-    metrics: [],
-  }));
-  windows[0].metrics.push({
-    provider: "example",
-    model: "demo",
-    requests: 2,
-    failures: 1,
-    input_tokens: 10,
-    output_tokens: 4,
-    cost_nano_usd: 123456789,
-    unpriced_requests: 1,
-  });
-  assert.deepEqual(JSON.parse(body), {
-    version: 1,
-    source_id: "sample",
-    gateway: "demo",
-    revision: now,
-    windows,
-  });
-  assert.equal(cursor(), now - 2 * minute);
-  await run(1);
-  const next = JSON.parse(posts[1].body);
-  assert.equal(next.windows.length, 4);
-  assert.equal(next.windows[0].start, now - 5 * minute);
-});
-
-test("a non-204 response preserves the first start, retries sign again and backfill is bounded", async (t) => {
-  const { run, cursor, posts } = setup(t);
-  globalThis.fetch.mock.mockImplementationOnce(
-    async () => new Response(null, { status: 200 }),
-    1,
-  );
-  await assert.rejects(run(), /Failed gateway/);
-  assert.equal(cursor(), null);
-  await run(20);
-  assert.equal(
-    posts[0].headers["X-Agent-Timestamp"],
-    String((now + 20 * minute) / 1000),
-  );
-  const { windows } = JSON.parse(posts[0].body);
-  assert.equal(windows[0].start, start);
-  assert.equal(windows.length, 15);
-  assert.equal(cursor(), start + 15 * minute);
-});
-
-test("a failed read never becomes zero traffic or blocks another gateway", async (t) => {
-  const { env, run, posts, cursor } = setup(t);
-  env.GATEWAYS = "demo, other,other";
-  globalThis.fetch.mock.mockImplementationOnce(async () =>
-    Response.json({ success: false, result: [] }),
-  );
-  await assert.rejects(run(), /1\/2/);
-  assert.equal(posts.length, 1);
-  assert.equal(cursor(), null);
-  assert.equal(cursor("other"), now - 2 * minute);
-});
-
-test("duplicate pages are discarded and retried as disjoint intervals", async (t) => {
-  const { env } = setup(t);
-  const sample = event("one", start);
-  globalThis.fetch.mock.mockImplementationOnce(async () =>
-    Response.json({ result: [sample, sample] }),
-  );
-  globalThis.fetch.mock.mockImplementationOnce(
-    async () => Response.json({ result: [sample] }),
-    1,
-  );
-  const rows = await collect(env, "demo", start, start + minute);
-  assert.equal(rows.length, 1);
-  assert.equal(globalThis.fetch.mock.callCount(), 3);
-});
-
-test("a full page fetches another page before submitting separate model groups", async (t) => {
-  const { run, posts } = setup(t);
-  const rows = Array.from({ length: 50 }, (_, i) => event("id" + i, start + i));
-  globalThis.fetch.mock.mockImplementationOnce(async () =>
-    Response.json({ result: rows }),
-  );
-  globalThis.fetch.mock.mockImplementationOnce(async (url) => {
-    assert.equal(new URL(url).searchParams.get("page"), "2");
-    return Response.json({
-      result: [{ ...event("extra", start), model: "second" }],
-    });
-  }, 1);
-  await run();
-  const metrics = JSON.parse(posts[0].body).windows[0].metrics;
+test("one closed-minute range, explicit empty windows and authenticated transfer", async (t) => {
+  const s = setup(t);
+  await s.run();
+  assert.equal(s.reads.length, 1);
+  assert.equal(s.posts.length, 1);
+  const { body, options: o, u } = s.posts[0];
+  assert.equal(body.version, 2);
+  assert.equal(body.api_calls, 1);
   assert.deepEqual(
-    metrics.map((r) => [r.model, r.requests]),
+    body.windows.map((w) => w.metrics.length),
+    [0, 0, 1, 0],
+  );
+  assert.equal(body.windows.at(-1).start, tick - 3 * minute);
+  assert.equal(u.pathname, "/api/ingest/v2");
+  assert.ok(!o.body.includes("local-id"));
+  assert.equal(o.headers.Authorization, undefined);
+  assert.equal(
+    o.headers["X-Agent-Signature"],
+    createHmac("sha256", s.env.SIGNING_KEY)
+      .update(o.headers["X-Agent-Timestamp"] + "." + o.body)
+      .digest("hex"),
+  );
+  assert.equal(o.redirect, "manual");
+  assert.equal(s.reads[0].options.redirect, "manual");
+});
+
+test("failure map, explicit 402 subset, successful durations only, inclusive bounds and overflow", () => {
+  const records = [...bounds, 900001, 0, null, undefined, -1, ""].map(
+    (duration) => ({ ...row, duration }),
+  );
+  for (const status_code of [402, "402", 429, 200, undefined, 999])
+    records.push({
+      ...row,
+      success: false,
+      status_code,
+      rejection_reason: status_code === 402 ? "insufficient_balance" : null,
+    });
+  const m = summarize(
+    records.map(cloudflareEvent),
+    tick - 4 * minute,
+    tick - 3 * minute,
+  )[0].metrics[0];
+  assert.deepEqual(m.error_status, { 402: 2, 429: 1, 200: 1, unknown: 2 });
+  assert.equal(m.insufficient_balance, 1);
+  assert.equal(m.failures, 6);
+  assert.equal(m.duration_count, 24);
+  assert.deepEqual(m.duration_histogram, [2, ...Array(22).fill(1)]);
+  assert.equal(m.duration_sum_ms, bounds.reduce((a, b) => a + b) + 900001);
+});
+
+test("backfill covers a six-hour interruption even with no local progress", () => {
+  const missing = new Set(
+    Array.from({ length: 360 }, (_, i) => tick - i * minute),
+  );
+  for (let j = 1; j <= 1440; j++) {
+    const at = tick + j * minute;
+    for (const [a, b] of ranges(at)) {
+      assert.ok(a < b && b - a <= 15 * minute && b <= at - 2 * minute);
+      for (let ts = a; ts < b; ts += minute) missing.delete(ts);
+    }
+  }
+  assert.equal(missing.size, 0);
+});
+
+test("distinct read counters and revisions for live and historical slices", async (t) => {
+  const s = setup(t);
+  await s.run({ scheduledTime: tick - 10 * minute });
+  assert.equal(new Set(s.posts.map((p) => p.body.revision)).size, 2);
+  assert.equal(
+    s.posts.reduce((n, p) => n + p.body.api_calls, 0),
+    2,
+  );
+});
+test("failed and redirected reads never send false zeros or block siblings", async (t) => {
+  const s = setup(t, {
+    logs: (u) => (u.pathname.includes("/bad/") ? 307 : []),
+  });
+  s.env.GATEWAYS = "bad,demo,demo";
+  await assert.rejects(s.run());
+  assert.deepEqual(s.errors, [["bad", "LOG_HTTP_307"]]);
+  assert.deepEqual(
+    s.posts.map((p) => p.body.gateway),
+    ["demo"],
+  );
+});
+test("a duplicate across pages causes recursive splitting, reads are counted", async (t) => {
+  let n = 0;
+  const s = setup(t, {
+    logs: () =>
+      ++n === 1
+        ? Array.from({ length: 50 }, (_, i) => ({ ...row, id: String(i) }))
+        : n === 2
+          ? [{ ...row, id: "0" }]
+          : [row],
+  });
+  await s.run();
+  assert.equal(s.posts[0].body.api_calls, 4);
+  assert.equal(s.posts[0].body.windows[2].metrics[0].requests, 1);
+});
+test("only 204 is an ACK", async (t) => {
+  const s = setup(t, { ack: 302 });
+  await assert.rejects(s.run());
+  assert.deepEqual(s.errors, [["demo", "INGEST_HTTP_302"]]);
+});
+test("local replay is bounded and billing stays off", async (t) => {
+  const s = setup(t);
+  s.env.BILLING_ENABLED = true;
+  await replay(s.env, tick - 10 * minute, tick - 2 * minute);
+  assert.equal(s.posts.length, 1);
+  await assert.rejects(replay(s.env, tick - 20 * minute, tick - 2 * minute));
+  await assert.rejects(replay(s.env, tick - 2 * minute, tick));
+});
+test("invalid and v1 destinations fail before any reads", async (t) => {
+  const s = setup(t);
+  for (const v of [
+    "http://example.invalid/api/ingest/v2",
+    "https://example.invalid/api/ingest/v1",
+    "https://example.invalid/api/ingest/v2?x=1",
+  ]) {
+    s.env.ENDPOINT = v;
+    await assert.rejects(s.run());
+  }
+  assert.equal(s.reads.length, 0);
+});
+test("billing requires explicit opt-in and uses even minutes only", async (t) => {
+  const s = setup(t);
+  s.env.BILLING_ENABLED = "false";
+  await s.run();
+  s.env.BILLING_ENABLED = "true";
+  await s.run({ scheduledTime: tick - minute });
+  assert.ok(s.posts.every((p) => !p.body.invoices));
+});
+test("opt-in sends USD only, strips URLs, maps negative balances and isolates logs", async (t) => {
+  const s = setup(t, {
+    logs: () => 403,
+    pages: [{ invoices: [invoice, { ...invoice, id: "i2", currency: "eur" }] }],
+  });
+  s.env.BILLING_ENABLED = true;
+  await assert.rejects(s.run());
+  const { u, body } = s.posts[0];
+  assert.equal(u.pathname, "/api/ingest/billing/v2");
+  assert.equal(body.version, 2);
+  assert.equal(body.balance_nano_usd, -2500000);
+  assert.deepEqual(body.invoices, [
+    {
+      id: "i",
+      paid_cents: 10500,
+      issued: 1700000000000,
+      status: "paid",
+      origin: "manual",
+    },
+  ]);
+  assert.equal(body.truncated, true);
+  assert.equal(body.failed, false);
+});
+test("invoice outage retains the balance and marks it partial", async (t) => {
+  const s = setup(t, { pages: [403] });
+  s.env.BILLING_ENABLED = true;
+  await s.run();
+  const p = s.posts.find((p) => p.body.invoices);
+  assert.equal(p.body.truncated, true);
+  assert.equal(p.body.failed, false);
+  assert.equal(p.body.threshold_cents, null);
+});
+test("balance outage does not block usage", async (t) => {
+  const s = setup(t, { balance: 403 });
+  s.env.BILLING_ENABLED = true;
+  await assert.rejects(s.run());
+  assert.equal(s.posts[0].body.gateway, "demo");
+  assert.deepEqual(s.errors, [[null, "BALANCE_HTTP_403"]]);
+});
+test("multiple invoice pages are deduplicated and capped at 100 per report", async (t) => {
+  const s = setup(t, {
+    pages: [
+      {
+        invoices: Array.from({ length: 100 }, (_, i) => ({
+          ...invoice,
+          id: "i" + i,
+        })),
+        pagination: { has_more: true },
+      },
+      { invoices: [invoice, invoice] },
+    ],
+  });
+  s.env.BILLING_ENABLED = "true";
+  await s.run();
+  assert.deepEqual(
+    s.posts
+      .filter((p) => p.body.invoices)
+      .map((p) => [p.body.invoices.length, p.body.truncated]),
     [
-      ["demo", 50],
-      ["second", 1],
+      [100, true],
+      [1, false],
     ],
   );
-});
-
-test("invalid destination fails before any request", async (t) => {
-  const { env, run } = setup(t);
-  env.ENDPOINT = "http://receiver.invalid/api/ingest/v1";
-  await assert.rejects(run(), /Invalid ENDPOINT/);
-  assert.equal(globalThis.fetch.mock.callCount(), 0);
-  assert.equal(worker.fetch, undefined);
-});
-
-for (const [code, index, response] of [
-  ["LOG_HTTP_302", 0, () => Response.redirect("https://other.invalid/", 302)],
-  [
-    "INGEST_HTTP_307",
-    1,
-    () => Response.redirect("https://other.invalid/", 307),
-  ],
-  ["LOG_HTTP_403", 0, () => new Response("private", { status: 403 })],
-  ["INGEST_HTTP_401", 1, () => new Response("private", { status: 401 })],
-  [
-    "LOG_NETWORK",
-    0,
-    () => {
-      throw Error("private URL");
-    },
-  ],
-  [
-    "INGEST_NETWORK",
-    1,
-    () => {
-      throw Error("private credentials");
-    },
-  ],
-  ["LOG_VALIDATION", 0, () => new Response("private invalid JSON")],
-  ["LOG_HTTP", 0, () => ({ status: "403 private" })],
-]) {
-  test("private diagnostics return only " + code, async (t) => {
-    const { env, run, cursor } = setup(t);
-    const failures = [];
-    env.onFailure = async (...args) => {
-      await new Promise((resolve) => setImmediate(resolve));
-      failures.push(args);
-      throw Error("private callback data");
-    };
-    globalThis.fetch.mock.mockImplementationOnce(async () => response(), index);
-    await assert.rejects(run(), { message: "Failed gateway syncs: 1/1" });
-    assert.deepEqual(failures, [["demo", code]]);
-    assert.equal(cursor(), null);
-    await run(1);
-    assert.equal(failures.length, 1);
-  });
-}
-
-test("a progress write failure is attributed only to the affected gateway", async (t) => {
-  const { env, run, cursor } = setup(t);
-  env.GATEWAYS = "demo,other";
-  const failures = [];
-  env.onFailure = (...args) => failures.push(args);
-  const prepare = env.DB.prepare;
-  env.DB.prepare = (sql) => ({
-    bind(...args) {
-      if (sql.startsWith("UPDATE") && args[2] === "demo")
-        throw Error("private SQL");
-      return prepare(sql).bind(...args);
-    },
-  });
-  await assert.rejects(run(), { message: "Failed gateway syncs: 1/2" });
-  assert.deepEqual(failures, [["demo", "PROGRESS_WRITE"]]);
-  assert.equal(cursor(), null);
-  assert.equal(cursor("other"), now - 2 * minute);
 });

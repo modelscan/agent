@@ -3,6 +3,8 @@ import { minute, summarize } from "./core/summarize.mjs";
 import { batches, send } from "./delivery.mjs";
 import { reportFailure } from "./diagnostics.mjs";
 
+import { syncBilling } from "./billing.mjs";
+
 function gatewaysFor(env) {
   for (const field of [
     "ACCOUNT_ID",
@@ -15,7 +17,6 @@ function gatewaysFor(env) {
     if (typeof env[field] !== "string" || !env[field].trim())
       throw Error("Missing " + field);
   }
-  if (!env.DB?.prepare) throw Error("Missing DB");
   if (!URL.canParse(env.ENDPOINT)) throw Error("Invalid ENDPOINT");
   const url = new URL(env.ENDPOINT);
   if (
@@ -24,7 +25,7 @@ function gatewaysFor(env) {
     url.password ||
     url.search ||
     url.hash ||
-    url.pathname !== "/api/ingest/v1"
+    url.pathname !== "/api/ingest/v2"
   )
     throw Error("Invalid ENDPOINT");
   const ids = env.GATEWAYS.split(",").map((g) => g.trim());
@@ -33,107 +34,87 @@ function gatewaysFor(env) {
   return [...new Set(ids)];
 }
 
-async function sync(env, gateway, revision) {
-  let stage = "PROGRESS_READ";
-  async function publish(start, end, acknowledge) {
-    stage = "LOG_VALIDATION";
-    const events = await collect(env, gateway, start, end);
+// Aligned UTC slices. Distribute the previous two hours over each quarter hour.
+// The additional passes catch extended outages with no local checkpoint.
+export function ranges(tick) {
+  const until = Math.floor(tick / minute) - 2;
+  const slot = until % 15;
+  const block = until - slot;
+  const result = [[until - 4, until]];
+  const offset =
+    slot < 8 ? (slot + 1) * 15 : slot === 8 ? 360 : slot === 9 ? 1425 : null;
+  if (offset !== null) {
+    const start = block - offset;
+    // Avoid duplicate minutes with the live read.
+    result.push([start, Math.min(start + 15, until - 4)]);
+  }
+  return result.map(([start, end]) => [start * minute, end * minute]);
+}
+
+async function publish(env, gateway, revision, start, end) {
+  const stats = { calls: 0 };
+  let stage = "LOG_VALIDATION";
+  try {
+    const events = await collect(env, gateway, start, end, stats);
     stage = "METRICS_VALIDATION";
     const windows = summarize(events, start, end);
     stage = "BATCH_VALIDATION";
-    for (const part of batches(env.SOURCE_ID, gateway, revision, windows)) {
+    for (const part of batches(
+      env.SOURCE_ID,
+      gateway,
+      revision,
+      windows,
+      stats.calls,
+    )) {
       stage = "SIGNING";
       await send(env, part.body);
-      await acknowledge(part.last + minute);
     }
-  }
-
-  try {
-    const limit = Math.floor(revision / minute) * minute - 2 * minute;
-    const query = (sql) => env.DB.prepare(sql).bind(env.SOURCE_ID, gateway);
-    const lookup = () =>
-      query(
-        "SELECT initial_start,confirmed_until FROM agent_progress WHERE source_id=? AND gateway=?",
-      ).first();
-    let mark = await lookup();
-    if (!mark) {
-      stage = "PROGRESS_INIT";
-      // Pin the first window even when the first send fails for multiple ticks.
-      await env.DB.prepare(
-        "INSERT OR IGNORE INTO agent_progress(source_id,gateway,initial_start) VALUES(?,?,?)",
-      )
-        .bind(env.SOURCE_ID, gateway, limit - 5 * minute)
-        .run();
-      mark = await lookup();
-    }
-    let confirmed = mark.confirmed_until;
-    if (confirmed == null || confirmed < limit) {
-      const start =
-        confirmed == null
-          ? mark.initial_start
-          : Math.max(mark.initial_start, confirmed - 3 * minute);
-      const end = Math.min(limit, start + 15 * minute);
-      if (start >= end) return;
-      await publish(start, end, async (until) => {
-        stage = "PROGRESS_WRITE";
-        await env.DB.prepare(
-          `UPDATE agent_progress SET confirmed_until=?
-           WHERE source_id=? AND gateway=? AND (confirmed_until IS NULL OR confirmed_until<?)`,
-        )
-          .bind(until, env.SOURCE_ID, gateway, until)
-          .run();
-      });
-      confirmed = end;
-    }
-
-    const step = 10 * minute;
-    async function repair(table, delay) {
-      const boundary = Math.floor(limit / step) * step - delay * step;
-      const due = Math.min(confirmed, boundary);
-      if (due <= mark.initial_start) return;
-      stage = "RECHECK_READ";
-      const prior = await query(
-        `SELECT rechecked_until FROM ${table} WHERE source_id=? AND gateway=?`,
-      ).first();
-      const start = Math.max(
-        mark.initial_start,
-        prior?.rechecked_until ??
-          (delay === 6 ? boundary - step : mark.initial_start),
-      );
-      if (start >= due) return;
-      // Catch up one aligned interval per tick, including partial first intervals.
-      const end = Math.min(due, (Math.floor(start / step) + 1) * step);
-      await publish(start, end, async (until) => {
-        stage = "RECHECK_WRITE";
-        await env.DB.prepare(
-          `INSERT INTO ${table}(source_id,gateway,rechecked_until) VALUES(?,?,?)
-         ON CONFLICT(source_id,gateway) DO UPDATE SET rechecked_until=excluded.rechecked_until
-         WHERE excluded.rechecked_until > ${table}.rechecked_until`,
-        )
-          .bind(env.SOURCE_ID, gateway, until)
-          .run();
-      });
-    }
-    await repair("agent_recheck", 2);
-    await repair("agent_final_scan", 6);
   } catch (error) {
-    if (typeof env.onFailure === "function") {
-      await reportFailure(env, gateway, stage, error);
-    }
-    throw error;
+    await reportFailure(env, gateway, stage, error);
+    throw Error("Usage sync failed");
   }
+}
+
+// Local operator entry point only. No HTTP handler or remote commands.
+export async function replay(env, start, end) {
+  const ids = gatewaysFor(env);
+  const revision = Date.now();
+  if (
+    ![start, end].every((n) => Number.isSafeInteger(n) && n % minute === 0) ||
+    start >= end ||
+    end - start > 15 * minute ||
+    start < revision - 7 * 86400000 ||
+    end > revision - 2 * minute
+  )
+    throw Error("Invalid replay range");
+  for (const gateway of ids) await publish(env, gateway, revision, start, end);
 }
 
 export default {
   async scheduled(event, env) {
-    const gateways = gatewaysFor(env);
+    const ids = gatewaysFor(env);
     const revision = Date.now();
-    const results = await Promise.allSettled(
-      gateways.map((g) => sync(env, g, revision)),
+    const tick = event.scheduledTime;
+    if (!Number.isSafeInteger(tick) || tick > revision + minute)
+      throw Error("Invalid tick");
+    const jobs = ids.flatMap((gateway) =>
+      ranges(Math.min(tick, revision)).map(([start, end], index) =>
+        publish(env, gateway, revision - index, start, end),
+      ),
     );
-    const failed = results.filter((x) => x.status === "rejected").length;
-    // Never surface upstream error bodies, request metadata or URLs in logs.
-    if (failed)
-      throw Error("Failed gateway syncs: " + failed + "/" + gateways.length);
+    if (
+      (env.BILLING_ENABLED === true || env.BILLING_ENABLED === "true") &&
+      Math.floor(tick / minute) % 2 === 0
+    ) {
+      jobs.push(
+        syncBilling(env).catch(async (error) => {
+          await reportFailure(env, null, "BILLING_INVALID", error);
+          throw Error("Billing sync failed");
+        }),
+      );
+    }
+    const results = await Promise.allSettled(jobs);
+    const failed = results.filter((r) => r.status === "rejected").length;
+    if (failed) throw Error("Failed tasks: " + failed + "/" + jobs.length);
   },
 };

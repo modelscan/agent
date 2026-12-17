@@ -20,6 +20,9 @@ test("aggregate fields exclude raw payloads, identifiers and metadata", () => {
     input: 0,
     output: 0,
     nano: null,
+    status: "unknown",
+    insufficient: false,
+    duration: null,
     success: true,
   });
   const windows = summarize(
@@ -43,8 +46,12 @@ test("split batches by encoded bytes, never split a single minute", () => {
     start: i * minute,
     metrics: [{ model: "\u4e00".repeat(6200) }],
   }));
-  const parts = batches("sample", "demo", 1, windows);
+  const parts = batches("sample", "demo", 1, windows, 9);
   assert.equal(parts.length, 2);
+  assert.deepEqual(
+    parts.map((p) => JSON.parse(p.body).api_calls),
+    [9, 0],
+  );
   assert.ok(parts.every((p) => Buffer.byteLength(p.body) <= 256 * 1024));
   assert.deepEqual(
     parts.flatMap((p) => JSON.parse(p.body).windows),
